@@ -1,0 +1,698 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index f525ca3..d610214 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -1,16 +1,3 @@
+-import org.gradle.api.DefaultTask
+-import org.gradle.api.file.ConfigurableFileCollection
+-import org.gradle.api.file.DirectoryProperty
+-import org.gradle.api.file.RegularFileProperty
+-import org.gradle.api.tasks.InputFile
+-import org.gradle.api.tasks.InputFiles
+-import org.gradle.api.tasks.OutputDirectory
+-import org.gradle.api.tasks.PathSensitive
+-import org.gradle.api.tasks.PathSensitivity
+-import org.gradle.api.tasks.TaskAction
+-import org.gradle.process.ExecOperations
+-import javax.inject.Inject
+-
+ plugins {
+     id("com.android.application")
+     id("org.jetbrains.kotlin.plugin.compose")
+@@ -20,14 +7,13 @@ android {
+     namespace = "dev.armbat"
+     compileSdk = 36
+     buildToolsVersion = "36.0.0"
+-    ndkVersion = "29.0.13113456"
+ 
+     defaultConfig {
+-        applicationId = "dev.armbat"
++        applicationId = "dev.armbat.sprinkleislands"
+         minSdk = 31
+         targetSdk = 36
+-        versionCode = 7
+-        versionName = "0.2.0"
++        versionCode = 10001
++        versionName = "1.0.1"
+         ndk {
+             abiFilters += "arm64-v8a"
+         }
+@@ -40,36 +26,6 @@ android {
+         val buildId = (project.findProperty("armbatBuildId") as String?) ?: ""
+         buildConfigField("String", "CHANNEL", "\"$channel\"")
+         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
+-        externalNativeBuild {
+-            cmake {
+-                targets += listOf("armbat_jni", "guestsdk")
+-                arguments += listOf(
+-                    "-DANDROID_STL=c++_static",
+-                    "-DANDROID_ARM_NEON=ON",
+-                    "-DARMBAT_GUEST_RUNTIME_BIONIC=ON",
+-                    // The runtime reports the APK version in its log; Gradle owns
+-                    // the number so there is no second copy to drift.
+-                    "-DARMBAT_VERSION_NAME=$versionName",
+-                    "-DARMBAT_VERSION_CODE=$versionCode",
+-                    // A warning in the container's own sources is an error only
+-                    // when asked for: -ParmbatWerror=true is the CI gate, a local
+-                    // build stays readable.
+-                    "-DARMBAT_WERROR=" +
+-                        if ((project.findProperty("armbatWerror") as String?) == "true") {
+-                            "ON"
+-                        } else {
+-                            "OFF"
+-                        },
+-                )
+-            }
+-        }
+-    }
+-
+-    externalNativeBuild {
+-        cmake {
+-            path = file("../CMakeLists.txt")
+-            version = "3.31.6"
+-        }
+     }
+ 
+     compileOptions {
+@@ -84,12 +40,6 @@ android {
+         buildConfig = true
+     }
+ 
+-    // The container's android.app.NativeActivity is compiled and dexed on its own
+-    // (see dexGuestPlatform below): the class has to be defined by the guest
+-    // class loader and has to keep the platform name, so it cannot live in the
+-    // application's own dex.
+-    sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("platform").get().asFile)
+-
+     signingConfigs {
+         // The upload key comes from the environment and is never in the tree.
+         // Without it the release build is left unsigned instead of failing.
+@@ -121,7 +71,6 @@ android {
+         // after seeing it. Pass -ParmbatDebuggable=true to keep a debuggable
+         // container when the container itself is what is being debugged.
+         debug {
+-            applicationIdSuffix = ".debug"
+             isDebuggable = (project.findProperty("armbatDebuggable") as String?) == "true"
+         }
+     }
+@@ -165,87 +114,3 @@ dependencies {
+     implementation("com.google.guava:guava:32.0.1-android")
+     testImplementation("junit:junit:4.13.2")
+ }
+-
+-// platform/src is compiled against android.jar and dexed separately: the guest
+-// class loader must define android.app.NativeActivity itself, and the class has
+-// to carry the platform name, so it cannot ship in the application's own dex.
+-val platformClassesDir = layout.buildDirectory.dir("platform-classes")
+-
+-val compileGuestPlatform = tasks.register<JavaCompile>("compileGuestPlatform") {
+-    source = rootProject.fileTree("platform/src") { include("**/*.java") }
+-    classpath = files(androidComponents.sdkComponents.bootClasspath)
+-    destinationDirectory.set(platformClassesDir)
+-    options.release.set(17)
+-}
+-
+-val dexGuestPlatform = tasks.register<DexGuestPlatformTask>("dexGuestPlatform") {
+-    dependsOn(compileGuestPlatform)
+-
+-    // Resolved while the project is still available: the configuration cache
+-    // replays the action without one.
+-    val sdk = androidComponents.sdkComponents
+-    val buildTools = android.buildToolsVersion
+-    platformClasses.from(platformClassesDir)
+-    bootClasspath.from(sdk.bootClasspath)
+-    d8Jar.set(sdk.sdkDirectory.map { it.file("build-tools/$buildTools/lib/d8.jar") })
+-    outputDirectory.set(layout.buildDirectory.dir("platform"))
+-}
+-
+-tasks.named("preBuild").configure {
+-    dependsOn(dexGuestPlatform)
+-}
+-
+-/**
+- * Dexes the guest's platform classes with the SDK's d8.
+- *
+- * A task class rather than a JavaExec with a doFirst: an action that reads
+- * `androidComponents` or a file tree at execution time cannot be replayed from
+- * the configuration cache, and the dexer is the one task here that needs the
+- * SDK's own tool.
+- */
+-abstract class DexGuestPlatformTask : DefaultTask() {
+-
+-    @get:InputFiles
+-    @get:PathSensitive(PathSensitivity.RELATIVE)
+-    abstract val platformClasses: ConfigurableFileCollection
+-
+-    @get:InputFiles
+-    @get:PathSensitive(PathSensitivity.RELATIVE)
+-    abstract val bootClasspath: ConfigurableFileCollection
+-
+-    @get:InputFile
+-    abstract val d8Jar: RegularFileProperty
+-
+-    @get:OutputDirectory
+-    abstract val outputDirectory: DirectoryProperty
+-
+-    @get:Inject
+-    abstract val exec: ExecOperations
+-
+-    @TaskAction
+-    fun dex() {
+-        val out = outputDirectory.get().asFile
+-        out.deleteRecursively()
+-        out.mkdirs()
+-        // d8 needs one file from the boot classpath: the platform's android.jar.
+-        val androidJar = bootClasspath.files.first { it.name == "android.jar" }
+-        exec.javaexec {
+-            classpath(d8Jar)
+-            mainClass.set("com.android.tools.r8.D8")
+-            args(
+-                "--release", "--min-api", "31",
+-                "--lib", androidJar.absolutePath,
+-                "--output", out.absolutePath,
+-            )
+-            // `files` of a collection built from a directory is the directory
+-            // itself; asFileTree is what expands it into the .class entries.
+-            args(platformClasses.asFileTree.files.map { it.absolutePath })
+-        }
+-        // The guest class loader opens the asset by this name, and d8 only ever
+-        // writes classes.dex.
+-        val dex = out.resolve("classes.dex")
+-        check(dex.renameTo(out.resolve("guestplatform.dex"))) {
+-            "d8 did not produce classes.dex"
+-        }
+-    }
+-}
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 6a6eb17..f1c4c49 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,87 +1,20 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+-    xmlns:tools="http://schemas.android.com/tools">
++<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+ 
+-    <!--
+-        The container process carries the permissions its guests ask for. An
+-        archive cannot be installed, so the permission it declares can only be
+-        held by this process; MainActivity asks for the runtime ones before the
+-        guest starts. These are the ones the imported archives declare; a later
+-        step derives the set from the archive itself instead of listing it here,
+-        because the manifest is fixed at build time.
+-    -->
+     <uses-permission android:name="android.permission.INTERNET" />
+-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+-    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+-    <uses-permission android:name="android.permission.VIBRATE" />
+-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+-    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+-    <uses-permission android:name="android.permission.BLUETOOTH" />
+-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+-    <!--
+-        A title that drives a Bluetooth accessory scans for it right after the
+-        enable prompt. Since Android 12 the scan and the advertise call are
+-        runtime permissions of their own; the guest's archive declares them but
+-        the container declares what it can carry, and a name missing here is
+-        never asked for. The scan then throws SecurityException on the guest's
+-        scanner thread, and an uncaught exception there takes the whole process
+-        down.
+-    -->
+-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+-    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+-    <!--
+-        Location is what the map and advertising SDKs of that era ask for first;
+-        without it getLastKnownLocation raises SecurityException inside a
+-        half-built SDK constructor, the SDK swallows it, and the object it left
+-        null crashes the process a few seconds later.
+-    -->
+-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+-    <uses-permission android:name="android.permission.CAMERA" />
+-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+-    <uses-permission android:name="android.permission.GET_ACCOUNTS" />
+-    <uses-permission android:name="android.permission.READ_CONTACTS" />
+-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+-    <uses-permission
+-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+-        android:maxSdkVersion="29" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+-    <!--
+-        The library, a game's data and its expansion files live under one folder
+-        on the shared storage, so they can be filled and copied out with a file
+-        manager or adb. Since Android 11 that needs all-files access; the
+-        launcher asks for it through the system screen on first start.
+-    -->
+-    <uses-permission
+-        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+-        tools:ignore="ScopedStorage" />
+-    <!--
+-        A running guest is announced as foreground work, so the process keeps
+-        the importance of a running application instead of a cached one.
+-    -->
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+-    <!--
+-        The container updates itself from its own releases. The platform still
+-        asks the user to allow installs from this application once; the updater
+-        only sends the downloaded APK to that installer.
+-    -->
+-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+ 
+     <application
+         android:name=".ArmbatApp"
+-        android:icon="@mipmap/ic_launcher"
+-        android:roundIcon="@mipmap/ic_launcher_round"
+-        android:label="@string/app_name"
++        android:icon="@drawable/sprinkle_islands_icon"
++        android:roundIcon="@drawable/sprinkle_islands_icon"
++        android:label="@string/sprinkle_islands_title"
+         android:localeConfig="@xml/locales_config"
+         android:allowBackup="false"
+         android:supportsRtl="true"
+-        android:usesCleartextTraffic="true"
++        android:usesCleartextTraffic="false"
+         android:theme="@style/Theme.Armbat">
+         <!--
+             android:debuggable is deliberately absent: the platform sets it for
+@@ -114,7 +47,7 @@
+         -->
+         <provider
+             android:name="androidx.core.content.FileProvider"
+-            android:authorities="${applicationId}.internal.fileprovider"
++            android:authorities="${applicationId}.files"
+             android:exported="false"
+             android:grantUriPermissions="true">
+             <meta-data
+@@ -123,34 +56,20 @@
+         </provider>
+ 
+         <activity
+-            android:name=".MainActivity"
+-            android:exported="true"
+-            android:launchMode="singleTop"
+-            android:configChanges="orientation|screenSize|keyboardHidden"
+-            android:theme="@style/Theme.Armbat">
++            android:name=".SprinkleActivity"
++            android:exported="true">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+                 <category android:name="android.intent.category.LAUNCHER" />
+             </intent-filter>
+-
+-            <!--
+-                An archive tapped in a file manager opens here instead of a
+-                package installer: the container cannot install a 32-bit APK,
+-                it adds it to its own library. The sender grants read access to
+-                the content URI for the duration of this activity.
+-
+-                Two actions arrive here in practice: VIEW from "Open" and the
+-                deprecated INSTALL_PACKAGE, which file managers still send for
+-                their "Install" button.
+-            -->
+-            <intent-filter>
+-                <action android:name="android.intent.action.VIEW" />
+-                <action android:name="android.intent.action.INSTALL_PACKAGE" />
+-                <category android:name="android.intent.category.DEFAULT" />
+-                <data android:mimeType="application/vnd.android.package-archive" />
+-            </intent-filter>
+         </activity>
+ 
++        <activity
++            android:name=".MainActivity"
++            android:exported="false"
++            android:launchMode="singleTop"
++            android:configChanges="orientation|screenSize|keyboardHidden" />
++
+         <!--
+             The standalone host: the same session as the embedded one, in an
+             activity of its own. A task with its own affinity keeps the library
+diff --git a/app/src/main/java/dev/armbat/ArmbatApp.kt b/app/src/main/java/dev/armbat/ArmbatApp.kt
+index 3131897..b232b71 100644
+--- a/app/src/main/java/dev/armbat/ArmbatApp.kt
++++ b/app/src/main/java/dev/armbat/ArmbatApp.kt
+@@ -19,6 +19,7 @@ class ArmbatApp : Application() {
+ 
+     override fun onCreate() {
+         super.onCreate()
++        GuestStorage.initialize(this)
+         ArmbatLog.init(this)
+ 		GuestDexRuntime.initialize(this)
+         installCrashHandler()
+diff --git a/app/src/main/java/dev/armbat/GuestService.kt b/app/src/main/java/dev/armbat/GuestService.kt
+index e81c9d9..1dc5680 100644
+--- a/app/src/main/java/dev/armbat/GuestService.kt
++++ b/app/src/main/java/dev/armbat/GuestService.kt
+@@ -8,7 +8,6 @@ import android.app.Service
+ import android.content.Context
+ import android.content.Intent
+ import android.content.pm.ServiceInfo
+-import android.net.wifi.WifiManager
+ import android.os.Binder
+ import android.os.Build
+ import android.os.IBinder
+@@ -35,8 +34,8 @@ open class GuestService : Service() {
+      * The host that bound to this service is gone.
+      *
+      * A guest world ends with its process, and in the embedded mode that is a
+-     * different process from this one: without the binding the notification and
+-     * the multicast lock would outlive the game they describe. The service is
++     * different process from this one: without the binding the notification
++     * would outlive the game. The service is
+      * started as well as bound, so it has to end itself here.
+      */
+     override fun onUnbind(intent: Intent?): Boolean {
+@@ -60,7 +59,7 @@ open class GuestService : Service() {
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+         val notification = Notification.Builder(this, CHANNEL)
+             .setSmallIcon(R.drawable.ic_guest)
+-            .setContentTitle("Armbat")
++            .setContentTitle(getString(R.string.sprinkle_islands_title))
+             .setContentText(getString(R.string.guest_notification_text))
+             .setOngoing(true)
+             .setShowWhen(false)
+@@ -71,17 +70,6 @@ open class GuestService : Service() {
+         } else {
+             startForeground(ID, notification)
+         }
+-        // A network game finds its peers through group-addressed frames, and the
+-        // Wi-Fi chipset drops those while no multicast lock is held: the guest
+-        // binds its port and broadcasts, and nothing ever comes back. The lock
+-        // follows the guest's lifetime, not the activity's.
+-        if (multicast == null) {
+-            val wifi = applicationContext.getSystemService(WifiManager::class.java)
+-            multicast = wifi?.createMulticastLock("armbat-lan")?.apply {
+-                setReferenceCounted(false)
+-                acquire()
+-            }
+-        }
+         // A guest cannot be resumed after the process is gone: restarting the
+         // service alone would leave a notification for an application that is
+         // no longer running.
+@@ -122,18 +110,6 @@ open class GuestService : Service() {
+         ).build()
+     }
+ 
+-    override fun onDestroy() {
+-        multicast?.let { lock ->
+-            if (lock.isHeld) {
+-                lock.release()
+-            }
+-        }
+-        multicast = null
+-        super.onDestroy()
+-    }
+-
+-    private var multicast: WifiManager.MulticastLock? = null
+-
+     companion object {
+         private const val CHANNEL = "guest"
+         private const val ID = 1
+diff --git a/app/src/main/java/dev/armbat/GuestStorage.kt b/app/src/main/java/dev/armbat/GuestStorage.kt
+index 11bced9..c10ac2b 100644
+--- a/app/src/main/java/dev/armbat/GuestStorage.kt
++++ b/app/src/main/java/dev/armbat/GuestStorage.kt
+@@ -1,42 +1,19 @@
+ package dev.armbat
+ 
+ import android.content.Context
+-import android.content.Intent
+-import android.net.Uri
+-import android.os.Environment
+-import android.provider.Settings
+ import java.io.File
+-import androidx.core.net.toUri
+ 
+-/**
+- * The shared tree the container keeps its guests in.
+- *
+- * Everything a guest owns lives under one folder on the shared storage instead
+- * of the container's private directory: the archives themselves, a game's
+- * internal data and its expansion files. The user can then put an APK or a
+- * downloaded obb there with a file manager or adb, and back a save up by
+- * copying it out. The layout mirrors what an installed application has, one
+- * level below the container's own folder:
+- *
+- *     armbat/<name>.apk
+- *     armbat/android/data/<package>/{files,cache,databases,shared_prefs}
+- *     armbat/android/obb/<package>
+- *
+- * The shared storage is only reachable with "all files access": since Android
+- * 11 an application cannot read an arbitrary folder on /sdcard without it.
+- * While it is missing the tree is unusable, so the launcher asks for it before
+- * anything else and the library stays empty until the answer is yes.
+- */
++/** Game files are contained in the launcher's private storage. */
+ object GuestStorage {
++    private lateinit var gameDirectory: File
+ 
+-    /** The folder under the shared storage root. */
+-    private const val FOLDER = "armbat"
++    fun initialize(context: Context) {
++        gameDirectory = File(context.filesDir, "armbat")
++    }
+ 
+-    /** Shared storage root, e.g. /storage/emulated/0. */
+-    @Suppress("DEPRECATION")
+-    fun root(): File = File(Environment.getExternalStorageDirectory(), FOLDER)
++    fun root(): File = gameDirectory
+ 
+-    fun isAvailable(): Boolean = Environment.isExternalStorageManager()
++    fun isAvailable(): Boolean = root().isDirectory || root().mkdirs() || root().isDirectory
+ 
+     /** The guest's external tree, the stand-in for Android/data on the shared storage. */
+     fun dataDir(packageName: String): File = File(root(), "android/data/$packageName")
+@@ -76,20 +53,9 @@ object GuestStorage {
+         obbDir(packageName).mkdirs()
+     }
+ 
+-    /**
+-     * The system screen that grants the shared storage. The per-application
+-     * one is the only way to ask; the general list is the fallback for a
+-     * platform that does not answer the first intent.
+-     */
+     fun request(context: Context) {
+-        val perApp = Intent(
+-            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+-            "package:${context.packageName}".toUri(),
+-        )
+-        runCatching { context.startActivity(perApp) }.onFailure {
+-            runCatching {
+-                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+-            }
+-        }
++        android.widget.Toast.makeText(
++            context, R.string.sprinkle_islands_open_error, android.widget.Toast.LENGTH_LONG,
++        ).show()
+     }
+ }
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 0dc26e8..cecbae3 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -161,4 +161,6 @@
+     <string name="delete_confirm_detail">%1$s is removed from the library. Its data and saves stay on the device.</string>
+     <string name="shortcut_title">Home screen shortcut</string>
+     <string name="shortcut_unsupported">The system launcher does not support pinned shortcuts.</string>
++    <string name="sprinkle_islands_title">Sprinkle Islands Free</string>
++    <string name="sprinkle_islands_open_error">Could not open the bundled game. Close the app and try again.</string>
+ </resources>
+diff --git a/runtime/src/hle/guest_opensles.cpp b/runtime/src/hle/guest_opensles.cpp
+index 3ed1b56..fb5dc42 100644
+--- a/runtime/src/hle/guest_opensles.cpp
++++ b/runtime/src/hle/guest_opensles.cpp
+@@ -71,6 +71,7 @@ constexpr const char* kKeyEngine = "engine";
+ constexpr const char* kKeyPlay = "play";
+ constexpr const char* kKeyRecord = "record";
+ constexpr const char* kKeyVolume = "volume";
++constexpr const char* kKeyPlaybackRate = "playbackrate";
+ constexpr const char* kKeyBufferQueue = "bufferqueue";
+ constexpr const char* kKeyAndroidBufferQueue = "androidbufferqueue";
+ constexpr const char* kKeyConfiguration = "configuration";
+@@ -93,6 +94,7 @@ const InterfaceInfo kInterfaces[] = {
+     {"SL_IID_PLAY", SL_IID_PLAY, kKeyPlay},
+     {"SL_IID_RECORD", SL_IID_RECORD, kKeyRecord},
+     {"SL_IID_VOLUME", SL_IID_VOLUME, kKeyVolume},
++    {"SL_IID_PLAYBACKRATE", SL_IID_PLAYBACKRATE, kKeyPlaybackRate},
+     {"SL_IID_BUFFERQUEUE", SL_IID_BUFFERQUEUE, kKeyBufferQueue},
+     {"SL_IID_ANDROIDSIMPLEBUFFERQUEUE", SL_IID_ANDROIDSIMPLEBUFFERQUEUE,
+      kKeyAndroidBufferQueue},
+@@ -181,6 +183,15 @@ const Slot kRecordSlots[] = {
+     {11, "sl.record.GetPositionUpdatePeriod"},
+ };
+ 
++const Slot kPlaybackRateSlots[] = {
++    {0, "sl.playbackrate.SetRate"},
++    {1, "sl.playbackrate.GetRate"},
++    {2, "sl.playbackrate.SetPropertyConstraints"},
++    {3, "sl.playbackrate.GetProperties"},
++    {4, "sl.playbackrate.GetCapabilitiesOfRate"},
++    {5, "sl.playbackrate.GetRateRange"},
++};
++
+ const Slot kVolumeSlots[] = {
+     {0, "sl.volume.SetVolumeLevel"},
+     {1, "sl.volume.GetVolumeLevel"},
+@@ -221,6 +232,7 @@ const SlotTable kSlotTables[] = {
+     {kKeyPlay, kPlaySlots, Count(kPlaySlots)},
+     {kKeyRecord, kRecordSlots, Count(kRecordSlots)},
+     {kKeyVolume, kVolumeSlots, Count(kVolumeSlots)},
++    {kKeyPlaybackRate, kPlaybackRateSlots, Count(kPlaybackRateSlots)},
+     {kKeyBufferQueue, kQueueSlots, Count(kQueueSlots)},
+     {kKeyAndroidBufferQueue, kQueueSlots, Count(kQueueSlots)},
+     {kKeyConfiguration, kConfigurationSlots, Count(kConfigurationSlots)},
+@@ -1694,6 +1706,79 @@ void QueueRegisterCallback(HleCall& call) {
+     call.Return(SL_RESULT_PARAMETER_INVALID);
+ }
+ 
++// ---- playback-rate interface ---------------------------------------------
++
++SLpermille* OutPermille(HleCall& call, std::uint32_t address) {
++    if (address == 0) {
++        return nullptr;
++    }
++    return reinterpret_cast<SLpermille*>(call.Mapped(address, sizeof(SLpermille)));
++}
++
++void PlaybackRateSetRate(HleCall& call) {
++    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
++    if (rate == nullptr) {
++        call.Return(SL_RESULT_PARAMETER_INVALID);
++        return;
++    }
++    call.Return((*rate)->SetRate(rate, static_cast<SLpermille>(call.Arg(1))));
++}
++
++void PlaybackRateGetRate(HleCall& call) {
++    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
++    auto* value = OutPermille(call, call.Arg(1));
++    if (rate == nullptr || value == nullptr) {
++        call.Return(SL_RESULT_PARAMETER_INVALID);
++        return;
++    }
++    call.Return((*rate)->GetRate(rate, value));
++}
++
++void PlaybackRateSetConstraints(HleCall& call) {
++    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
++    if (rate == nullptr) {
++        call.Return(SL_RESULT_PARAMETER_INVALID);
++        return;
++    }
++    call.Return((*rate)->SetPropertyConstraints(rate, call.Arg(1)));
++}
++
++void PlaybackRateGetProperties(HleCall& call) {
++    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
++    auto* properties = OutU32(call, call.Arg(1));
++    if (rate == nullptr || properties == nullptr) {
++        call.Return(SL_RESULT_PARAMETER_INVALID);
++        return;
++    }
++    call.Return((*rate)->GetProperties(rate, properties));
++}
++
++void PlaybackRateGetCapabilities(HleCall& call) {
++    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
++    auto* capabilities = OutU32(call, call.Arg(2));
++    if (rate == nullptr || capabilities == nullptr) {
++        call.Return(SL_RESULT_PARAMETER_INVALID);
++        return;
++    }
++    call.Return((*rate)->GetCapabilitiesOfRate(rate, static_cast<SLpermille>(call.Arg(1)),
++                                               capabilities));
++}
++
++void PlaybackRateGetRange(HleCall& call) {
++    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
++    auto* minimum = OutPermille(call, call.Arg(2));
++    auto* maximum = OutPermille(call, call.Arg(3));
++    auto* step = OutPermille(call, call.Arg(4));
++    auto* capabilities = OutU32(call, call.Arg(5));
++    if (rate == nullptr || minimum == nullptr || maximum == nullptr ||
++        step == nullptr || capabilities == nullptr) {
++        call.Return(SL_RESULT_PARAMETER_INVALID);
++        return;
++    }
++    call.Return((*rate)->GetRateRange(rate, static_cast<SLuint8>(call.Arg(1)), minimum,
++                                      maximum, step, capabilities));
++}
++
+ // ---- volume interface ----------------------------------------------------
+ 
+ // SLmillibel and SLpermille arrive in a register with their upper bits
+@@ -2072,6 +2157,13 @@ void RegisterOpenslesFunctions(HleRegistry& registry) {
+     registry.Add("sl.queue.GetState", QueueGetState);
+     registry.Add("sl.queue.RegisterCallback", QueueRegisterCallback);
+ 
++    registry.Add("sl.playbackrate.SetRate", PlaybackRateSetRate);
++    registry.Add("sl.playbackrate.GetRate", PlaybackRateGetRate);
++    registry.Add("sl.playbackrate.SetPropertyConstraints", PlaybackRateSetConstraints);
++    registry.Add("sl.playbackrate.GetProperties", PlaybackRateGetProperties);
++    registry.Add("sl.playbackrate.GetCapabilitiesOfRate", PlaybackRateGetCapabilities);
++    registry.Add("sl.playbackrate.GetRateRange", PlaybackRateGetRange);
++
+     registry.Add("sl.volume.SetVolumeLevel", VolumeSetLevel);
+     registry.Add("sl.volume.GetVolumeLevel", VolumeGetLevel);
+     registry.Add("sl.volume.GetMaxVolumeLevel", VolumeGetMaxLevel);
+diff --git a/app/src/main/java/dev/armbat/SprinkleActivity.kt b/app/src/main/java/dev/armbat/SprinkleActivity.kt
+new file mode 100644
+index 0000000..a188476
+--- /dev/null
++++ b/app/src/main/java/dev/armbat/SprinkleActivity.kt
+@@ -0,0 +1,50 @@
++package dev.armbat
++
++import android.app.Activity
++import android.os.Bundle
++import android.widget.Toast
++import java.io.File
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption
++
++class SprinkleActivity : Activity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        Thread(::openPackagedGame, "open-sprinkle-islands").start()
++    }
++
++    private fun openPackagedGame() {
++        val result = runCatching {
++            check(GuestStorage.isAvailable())
++            val archive = File(GuestStorage.root(), GAME_ARCHIVE)
++            if (!archive.isFile) {
++                val temporary = File.createTempFile("sprinkle-", ".apk", GuestStorage.root())
++                try {
++                    assets.open(GAME_ARCHIVE).use { source ->
++                        temporary.outputStream().use { destination -> source.copyTo(destination) }
++                    }
++                    Files.move(temporary.toPath(), archive.toPath(), StandardCopyOption.ATOMIC_MOVE)
++                } finally {
++                    temporary.delete()
++                }
++            }
++            archive
++        }
++        runOnUiThread {
++            if (isFinishing || isDestroyed) return@runOnUiThread
++            result.onSuccess { archive ->
++                GuestActivity.start(
++                    this, archive.absolutePath, getString(R.string.sprinkle_islands_title), null,
++                )
++            }.onFailure { error ->
++                ArmbatLog.e("SprinkleIslands", "Could not prepare the bundled game", error)
++                Toast.makeText(this, R.string.sprinkle_islands_open_error, Toast.LENGTH_LONG).show()
++            }
++            finish()
++        }
++    }
++
++    private companion object {
++        const val GAME_ARCHIVE = "sprinkle-islands-free-1.0.1.apk"
++    }
++}
